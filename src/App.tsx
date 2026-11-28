@@ -277,31 +277,31 @@ export default function App() {
           reader.readAsDataURL(selectedFile!);
         });
         payload = dataUrl.split(",")[1];
+      }
 
-        // If payload is over 15 MB, upload in 10 MB chunks to easily fit Cloud Run's 32 MB limit
-        if (payload.length > 15 * 1024 * 1024) {
-          const chunkSize = 10 * 1024 * 1024;
-          const totalChunks = Math.ceil(payload.length / chunkSize);
-          uploadId = `upload-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+      // If payload is over 15 MB, upload in 10 MB chunks to easily fit Cloud Run's 32 MB limit
+      if (conversionType !== "url" && payload.length > 15 * 1024 * 1024) {
+        const chunkSize = 10 * 1024 * 1024;
+        const totalChunks = Math.ceil(payload.length / chunkSize);
+        uploadId = `upload-${Date.now()}-${Math.random().toString(36).slice(2)}`;
 
-          for (let i = 0; i < totalChunks; i++) {
-            const chunkData = payload.slice(i * chunkSize, (i + 1) * chunkSize);
-            const chunkRes = await fetch("/api/upload/chunk", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                uploadId,
-                chunkIndex: i,
-                totalChunks,
-                data: chunkData,
-              }),
-            });
-            if (!chunkRes.ok) {
-              throw new Error("Failed to upload file chunk");
-            }
+        for (let i = 0; i < totalChunks; i++) {
+          const chunkData = payload.slice(i * chunkSize, (i + 1) * chunkSize);
+          const chunkRes = await fetch("/api/upload/chunk", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              uploadId,
+              chunkIndex: i,
+              totalChunks,
+              data: chunkData,
+            }),
+          });
+          if (!chunkRes.ok) {
+            throw new Error("Failed to upload file chunk");
           }
-          payload = "";
         }
+        payload = "";
       }
 
       const response = await fetch("/api/convert", {

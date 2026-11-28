@@ -41,6 +41,7 @@ async function startServer() {
 <head>
   <meta charset="utf-8">
   <title>PDF Renderer</title>
+  <link rel="icon" href="data:,">
   <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
 </head>
 <body style="margin: 0; background: white;">
@@ -91,7 +92,7 @@ async function startServer() {
 
       const numPages = doc.numPages;
       const canvas = document.getElementById('pdf-canvas');
-      const context = canvas.getContext('2d');
+      const context = canvas.getContext('2d', { willReadFrequently: true });
 
       for (let i = 1; i <= numPages; i++) {
         const page = await doc.getPage(i);
@@ -181,6 +182,7 @@ async function startServer() {
 
     let browser;
     let docId: string | null = null;
+    let htmlDocId: string | null = null;
     try {
       browser = await puppeteer.launch({
         args: [
@@ -211,13 +213,87 @@ async function startServer() {
 
         if (type === "url") {
           // payload is a URL
-          await page.goto(payload, { waitUntil: "networkidle2", timeout: 90000 });
+          await page.goto(payload, { waitUntil: "domcontentloaded", timeout: 60000 });
+          await page.waitForNetworkIdle({ idleTime: 500, concurrency: 2, timeout: 15000 }).catch(() => {});
+          await page
+            .evaluate(() => Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 3000))]))
+            .catch(() => {});
+          // Cancel any lingering stalled/polling network requests so page.pdf() never hangs waiting on them
+          await page.evaluate(() => window.stop()).catch(() => {});
         } else if (type === "html") {
-          // payload is raw HTML
-          await page.setContent(payload, {
-            waitUntil: "networkidle2",
-            timeout: 90000,
+          // Serve uploaded HTML locally to avoid CDP setContent limits and prevent
+          // hanging external subresources/trackers from causing 90s timeouts.
+          htmlDocId = `html-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+          tempDocuments.set(htmlDocId, {
+            buffer: Buffer.from(payload, "utf-8"),
+            mime: "text/html; charset=utf-8",
+            expires: Date.now() + 600000,
           });
+          const htmlInternalUrl = `http://127.0.0.1:${PORT}/api/internal-doc/${htmlDocId}`;
+
+          let blockExternalSubresources = false;
+          await page.setRequestInterception(true);
+          page.on("request", (interceptedReq) => {
+            const reqUrl = interceptedReq.url();
+            if (
+              reqUrl === htmlInternalUrl ||
+              reqUrl.startsWith("data:") ||
+              reqUrl.startsWith("blob:")
+            ) {
+              interceptedReq.continue();
+              return;
+            }
+            // Prevent relative links inside uploaded HTML from hitting our own app routes
+            if (
+              reqUrl.startsWith(`http://127.0.0.1:${PORT}/`) ||
+              reqUrl.startsWith(`http://localhost:${PORT}/`)
+            ) {
+              interceptedReq.abort("failed");
+              return;
+            }
+            if (blockExternalSubresources) {
+              interceptedReq.abort("blockedbyclient");
+              return;
+            }
+            interceptedReq.continue();
+          });
+
+          try {
+            await page.goto(htmlInternalUrl, {
+              waitUntil: "domcontentloaded",
+              timeout: 20000,
+            });
+            // Allow reachable external stylesheets, fonts, and images to settle without
+            // failing if a broken/slow external asset or tracker never finishes.
+            await page
+              .waitForNetworkIdle({ idleTime: 500, concurrency: 2, timeout: 8000 })
+              .catch(() => {});
+          } catch (navErr: any) {
+            if (navErr?.name === "TimeoutError") {
+              // A parser-blocking external script/stylesheet in <head> stalled DOM parsing.
+              // Reload with external subresources blocked so the uploaded HTML still renders.
+              blockExternalSubresources = true;
+              await page.goto(htmlInternalUrl, {
+                waitUntil: "domcontentloaded",
+                timeout: 30000,
+              });
+            } else {
+              throw navErr;
+            }
+          }
+
+          await page
+            .evaluate(() => Promise.race([document.fonts.ready, new Promise((r) => setTimeout(r, 3000))]))
+            .catch(() => {});
+
+          // Cancel any remaining stalled external subresources so Chromium's printToPDF proceeds immediately
+          blockExternalSubresources = true;
+          await page.evaluate(() => window.stop()).catch(() => {});
+
+          if (htmlDocId) {
+            tempDocuments.delete(htmlDocId);
+            htmlDocId = null;
+          }
         } else if (type === "word") {
           // payload is base64 word file (.docx)
           const htmlContent = `
@@ -432,11 +508,13 @@ async function startServer() {
           type === "word"
             ? {
                 printBackground: true,
+                timeout: 120000,
                 ...wordPdfOptions,
               }
             : {
                 format: "A4",
                 printBackground: true,
+                timeout: 120000,
                 margin: { top: "1cm", right: "1cm", bottom: "1cm", left: "1cm" },
               };
 
@@ -514,6 +592,9 @@ async function startServer() {
       console.error("Conversion Error:", err);
       if (docId) {
         tempDocuments.delete(docId);
+      }
+      if (htmlDocId) {
+        tempDocuments.delete(htmlDocId);
       }
       if (browser) browser.close().catch(() => {});
       if (!res.headersSent) {
