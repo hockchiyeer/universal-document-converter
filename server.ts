@@ -50,7 +50,34 @@ async function startServer() {
       pdfjsLib.GlobalWorkerOptions.workerSrc = '';
     }
 
-    window.renderPdfStreaming = async function(docUrl) {
+    function drawPageNumber(context, width, height, pageNum, totalPages) {
+      const label = pageNum + ' / ' + totalPages;
+      const fontSize = Math.max(12, Math.round(Math.min(width, height) * 0.018));
+      const bottomOffset = Math.max(16, Math.round(height * 0.022));
+
+      context.save();
+      context.font = '500 ' + fontSize + 'px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif';
+      context.textAlign = 'center';
+      context.textBaseline = 'middle';
+
+      const metrics = context.measureText(label);
+      const padX = Math.round(fontSize * 0.55);
+      const padY = Math.round(fontSize * 0.28);
+      const boxW = metrics.width + padX * 2;
+      const boxH = fontSize + padY * 2;
+      const centerX = width / 2;
+      const centerY = height - bottomOffset;
+
+      context.fillStyle = 'rgba(255, 255, 255, 0.88)';
+      context.fillRect(centerX - boxW / 2, centerY - boxH / 2, boxW, boxH);
+
+      context.fillStyle = '#374151';
+      context.fillText(label, centerX, centerY);
+      context.restore();
+    }
+
+    window.renderPdfStreaming = async function(docUrl, options) {
+      const showPageNumbers = options && options.showPageNumbers !== undefined ? Boolean(options.showPageNumbers) : true;
       const response = await fetch(docUrl);
       if (!response.ok) {
         throw new Error('Failed to fetch document: ' + response.status + ' ' + response.statusText);
@@ -76,10 +103,17 @@ async function startServer() {
         canvas.width = viewport.width;
         canvas.height = viewport.height;
 
+        context.fillStyle = '#ffffff';
+        context.fillRect(0, 0, canvas.width, canvas.height);
+
         await page.render({
           canvasContext: context,
           viewport: viewport
         }).promise;
+
+        if (showPageNumbers) {
+          drawPageNumber(context, canvas.width, canvas.height, i, numPages);
+        }
 
         const dataUrl = canvas.toDataURL('image/png');
         if (window.onPageRendered) {
@@ -173,6 +207,8 @@ async function startServer() {
           deviceScaleFactor: 2,
         });
 
+        let wordPdfOptions: Partial<import("puppeteer").PDFOptions> = {};
+
         if (type === "url") {
           // payload is a URL
           await page.goto(payload, { waitUntil: "networkidle2", timeout: 90000 });
@@ -198,12 +234,6 @@ async function startServer() {
                  section.docx { 
                      box-shadow: none !important; 
                      margin: 0 auto !important; 
-                     page-break-after: always;
-                     break-after: page;
-                 }
-                 section.docx:last-child {
-                     page-break-after: auto;
-                     break-after: auto;
                  }
               </style>
           </head>
@@ -264,6 +294,130 @@ async function startServer() {
           if (errorMessage) {
             throw new Error("Failed to render Word document: " + errorMessage);
           }
+
+          // Extract the Word document's actual page dimensions & margins before normalizing
+          // section.docx for multi-page Chromium print pagination.
+          // Without moving top/bottom padding into PDF page margins, continuous multi-page
+          // sections only receive top padding on page 1 and bottom padding on the final page.
+          const wordMetrics = await page.evaluate(() => {
+            const PX_TO_PT = 0.75; // 96px = 72pt = 1in
+            const sections = Array.from(document.querySelectorAll("section.docx")) as HTMLElement[];
+            const firstSection = sections[0];
+
+            let widthPt = 0;
+            let minHeightPt = 0;
+            let paddingTopPt = 0;
+            let paddingBottomPt = 0;
+
+            if (firstSection) {
+              const cs = window.getComputedStyle(firstSection);
+              widthPt = (parseFloat(cs.width) || 0) * PX_TO_PT;
+              minHeightPt = (parseFloat(cs.minHeight) || 0) * PX_TO_PT;
+              paddingTopPt = (parseFloat(cs.paddingTop) || 0) * PX_TO_PT;
+              paddingBottomPt = (parseFloat(cs.paddingBottom) || 0) * PX_TO_PT;
+            }
+
+            // Ensure every section has safe horizontal blank edges if the document omitted them
+            for (const sec of sections) {
+              const cs = window.getComputedStyle(sec);
+              const leftPt = (parseFloat(cs.paddingLeft) || 0) * PX_TO_PT;
+              const rightPt = (parseFloat(cs.paddingRight) || 0) * PX_TO_PT;
+              if (leftPt < 28) {
+                sec.style.paddingLeft = leftPt > 0 ? "28pt" : "54pt";
+              }
+              if (rightPt < 28) {
+                sec.style.paddingRight = rightPt > 0 ? "28pt" : "54pt";
+              }
+            }
+
+            // Apply print-pagination normalization:
+            // 1. Switch wrapper & sections from flex/hidden to block/visible for reliable Chromium pagination.
+            // 2. Remove vertical padding and min-height from section.docx so PDF @page margins apply
+            //    uniformly to EVERY page (first, middle, and last) without forcing blank overflow pages.
+            // 3. Neutralize docx-preview negative header/footer offsets that relied on section vertical padding.
+            const style = document.createElement("style");
+            style.id = "word-print-pagination-fix";
+            style.textContent = `
+              .docx-wrapper {
+                display: block !important;
+                background: #fff !important;
+                padding: 0 !important;
+              }
+              section.docx {
+                display: block !important;
+                overflow: visible !important;
+                box-shadow: none !important;
+                margin: 0 auto !important;
+                padding-top: 0 !important;
+                padding-bottom: 0 !important;
+                min-height: 0 !important;
+                height: auto !important;
+                max-width: 100% !important;
+                box-sizing: border-box !important;
+                page-break-after: always;
+                break-after: page;
+              }
+              section.docx:last-child {
+                page-break-after: auto;
+                break-after: auto;
+              }
+              section.docx > header {
+                margin-top: 0 !important;
+              }
+              section.docx > footer {
+                margin-bottom: 0 !important;
+              }
+              .docx tr, .docx img, .docx figure {
+                break-inside: avoid;
+                page-break-inside: avoid;
+              }
+              .docx thead {
+                display: table-header-group;
+              }
+              .docx h1, .docx h2, .docx h3, .docx h4, .docx h5, .docx h6 {
+                break-after: avoid;
+                page-break-after: avoid;
+              }
+              .docx p {
+                orphans: 2;
+                widows: 2;
+              }
+            `;
+            document.head.appendChild(style);
+
+            return { widthPt, minHeightPt, paddingTopPt, paddingBottomPt };
+          });
+
+          const DEFAULT_MARGIN_PT = 54; // ~19mm fallback when doc has no vertical margin
+          const MIN_MARGIN_PT = 28; // ~10mm minimum safe blank edge
+          const MAX_MARGIN_PT = 144; // 2in upper bound
+
+          const normalizeVerticalMargin = (pt: number) =>
+            pt > 0 ? Math.min(Math.max(pt, MIN_MARGIN_PT), MAX_MARGIN_PT) : DEFAULT_MARGIN_PT;
+
+          const PT_TO_MM = 25.4 / 72;
+          const ptToMm = (pt: number) => `${(pt * PT_TO_MM).toFixed(2)}mm`;
+
+          const topMarginPt = normalizeVerticalMargin(wordMetrics.paddingTopPt);
+          const bottomMarginPt = normalizeVerticalMargin(wordMetrics.paddingBottomPt);
+
+          const hasValidPageSize =
+            wordMetrics.widthPt >= 200 && wordMetrics.minHeightPt >= 200;
+
+          wordPdfOptions = {
+            ...(hasValidPageSize
+              ? {
+                  width: ptToMm(wordMetrics.widthPt),
+                  height: ptToMm(wordMetrics.minHeightPt),
+                }
+              : { format: "A4" }),
+            margin: {
+              top: ptToMm(topMarginPt),
+              right: 0,
+              bottom: ptToMm(bottomMarginPt),
+              left: 0,
+            },
+          };
         } else {
           await browser.close();
           return res
@@ -274,14 +428,17 @@ async function startServer() {
         // Emulate print media type for best layout.
         await page.emulateMediaType("screen");
 
-        const pdfOptions: import("puppeteer").PDFOptions = {
-          format: "A4",
-          printBackground: true,
-          margin:
-            type === "word"
-              ? { top: 0, right: 0, bottom: 0, left: 0 }
-              : { top: "1cm", right: "1cm", bottom: "1cm", left: "1cm" },
-        };
+        const pdfOptions: import("puppeteer").PDFOptions =
+          type === "word"
+            ? {
+                printBackground: true,
+                ...wordPdfOptions,
+              }
+            : {
+                format: "A4",
+                printBackground: true,
+                margin: { top: "1cm", right: "1cm", bottom: "1cm", left: "1cm" },
+              };
 
         pdfBuffer = await page.pdf(pdfOptions);
         await page.close();
@@ -331,9 +488,12 @@ async function startServer() {
         });
 
         const internalUrl = `/api/internal-doc/${docId}`;
-        await imgPage.evaluate(async (url: string) => {
-          return await (window as any).renderPdfStreaming(url);
-        }, internalUrl);
+        await imgPage.evaluate(
+          async (url: string) => {
+            return await (window as any).renderPdfStreaming(url, { showPageNumbers: true });
+          },
+          internalUrl,
+        );
 
         if (docId) {
           tempDocuments.delete(docId);

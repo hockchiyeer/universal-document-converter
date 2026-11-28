@@ -60,10 +60,38 @@ const convertPdfClientSide = async (
     canvas.width = viewport.width;
     canvas.height = viewport.height;
 
+    context!.fillStyle = "#ffffff";
+    context!.fillRect(0, 0, canvas.width, canvas.height);
+
     await page.render({
       canvasContext: context!,
       viewport,
     }).promise;
+
+    // Render centered page numbering at the bottom of each exported PDF page
+    const label = `${i} / ${numPages}`;
+    const fontSize = Math.max(12, Math.round(Math.min(canvas.width, canvas.height) * 0.018));
+    const bottomOffset = Math.max(16, Math.round(canvas.height * 0.022));
+
+    context!.save();
+    context!.font = `500 ${fontSize}px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif`;
+    context!.textAlign = "center";
+    context!.textBaseline = "middle";
+
+    const metrics = context!.measureText(label);
+    const padX = Math.round(fontSize * 0.55);
+    const padY = Math.round(fontSize * 0.28);
+    const boxW = metrics.width + padX * 2;
+    const boxH = fontSize + padY * 2;
+    const centerX = canvas.width / 2;
+    const centerY = canvas.height - bottomOffset;
+
+    context!.fillStyle = "rgba(255, 255, 255, 0.88)";
+    context!.fillRect(centerX - boxW / 2, centerY - boxH / 2, boxW, boxH);
+
+    context!.fillStyle = "#374151";
+    context!.fillText(label, centerX, centerY);
+    context!.restore();
 
     const dataUrl = canvas.toDataURL("image/png");
     zip.file(`page-${i}.png`, dataUrl.split(",")[1], { base64: true });
