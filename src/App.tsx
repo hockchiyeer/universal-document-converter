@@ -37,6 +37,9 @@ const convertPdfClientSide = async (
   const arrayBuffer = await file.arrayBuffer();
   const doc = await pdfjs.getDocument({
     data: arrayBuffer,
+    cMapUrl: "https://unpkg.com/pdfjs-dist@3.11.174/cmaps/",
+    cMapPacked: true,
+    standardFontDataUrl: "https://unpkg.com/pdfjs-dist@3.11.174/standard_fonts/",
     disableAutoFetch: true,
     disableStream: true,
   }).promise;
@@ -54,12 +57,23 @@ const convertPdfClientSide = async (
     const page = await doc.getPage(i);
     const unscaledViewport = page.getViewport({ scale: 1.0 });
     const maxDim = Math.max(unscaledViewport.width, unscaledViewport.height);
-    const scale = maxDim > 2500 ? 1.0 : (maxDim > 1400 ? 1.5 : 2.0);
+    let scale = 3.0;
+    if (maxDim > 2500) {
+      scale = 1.0;
+    } else if (maxDim > 1600) {
+      scale = 1.5;
+    } else if (maxDim > 1100 || numPages > 40) {
+      scale = 2.0;
+    } else if (numPages > 20) {
+      scale = 2.5;
+    }
     const viewport = page.getViewport({ scale });
 
     canvas.width = viewport.width;
     canvas.height = viewport.height;
 
+    context!.imageSmoothingEnabled = true;
+    context!.imageSmoothingQuality = "high";
     context!.fillStyle = "#ffffff";
     context!.fillRect(0, 0, canvas.width, canvas.height);
 
